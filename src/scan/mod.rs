@@ -135,13 +135,9 @@ pub fn scan_project(root: &Path) -> Index {
 
     // 第四遍：Redis / Config 索引（复用同一份类解析结果）
     let redis_records = redis::scan_redis(&classes);
-    let raw_java: Vec<(String, String)> = java_files
-        .iter()
-        .filter(|(rel, _)| rel.ends_with(".java"))
-        .cloned()
-        .collect();
+    let raw_by_file: BTreeMap<String, String> = java_files.iter().cloned().collect();
     let mut config_records = config::scan_config_files(root);
-    config_records.extend(config::scan_config_usages(&raw_java));
+    config_records.extend(config::scan_config_usages(&classes, &raw_by_file));
 
     let mut index = Index::new(&project, now_string());
     index.records = records;

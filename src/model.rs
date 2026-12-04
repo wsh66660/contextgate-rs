@@ -145,6 +145,10 @@ pub struct MethodLoc {
 /// 整张索引地图。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Index {
+    /// 索引结构版本（1 = 仅 SQL；2 = 含 redis_records/config_records）。
+    /// 加载时供版本检查与后续迁移使用，旧索引缺省视为 1
+    #[serde(default)]
+    pub schema_version: u32,
     pub project: String,
     pub generated_at: String,
     pub records: Vec<SqlRecord>,
@@ -174,6 +178,7 @@ pub struct Index {
 impl Index {
     pub fn new(project: &str, generated_at: String) -> Self {
         Index {
+            schema_version: 2,
             project: project.to_string(),
             generated_at,
             records: Vec::new(),

@@ -122,7 +122,11 @@ pub struct JavaClass {
 
 pub struct JavaMethod {
     pub name: String,
+    /// 方法声明起始行（1-based）
     pub line: u32,
+    /// 方法体 `{` 所在行（1-based）：方法体内调用行号的统一基准，
+    /// 声明与 `{` 跨行时可避免行号偏差
+    pub body_start_line: u32,
     pub params: Vec<String>,
     pub body: String,
     pub annotations: Vec<String>,
@@ -403,6 +407,7 @@ fn parse_members(body: &str, cls: &mut JavaClass, _decl_line: u32, body_off: u32
             cls.methods.push(JavaMethod {
                 name,
                 line,
+                body_start_line: line + chars[j..m + 1].iter().filter(|c| **c == '\n').count() as u32,
                 params,
                 body: body_text,
                 annotations,
@@ -811,7 +816,7 @@ fn scan_method_calls(
                                     .position(|&c| c == ';')
                                     .map(|e| i + e)
                                     .unwrap_or(i);
-                                let end_line = m.line
+                                let end_line = m.body_start_line
                                     + chars[..stmt_end]
                                         .iter()
                                         .filter(|&&c| c == '\n')

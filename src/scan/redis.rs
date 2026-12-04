@@ -21,24 +21,93 @@ const CLIENT_TYPES: &[&str] = &[
     "StatefulRedisConnection",
 ];
 
-/// (数据类型, 操作) 分类表：按方法名。
+/// Redis API 规则表：(数据结构, 方法名, 操作)。新增客户端/方法时只需扩表，
+/// 核心扫描逻辑不变。`value`/`hash` 等由 opsForXxx() 链推断；
+/// `direct` 为 RedisTemplate 顶层方法；`jedis` 为直连客户端；
+/// `bucket/map/lock/queue/collection` 为 Redisson 对象方法。
+const OPS: &[(&str, &str, &str)] = &[
+    // RedisTemplate 顶层
+    ("direct", "delete", "DELETE"),
+    ("direct", "hasKey", "EXISTS"),
+    ("direct", "expire", "EXPIRE"),
+    ("direct", "getExpire", "READ"),
+    // Value
+    ("value", "get", "READ"),
+    ("value", "multiGet", "READ"),
+    ("value", "set", "WRITE"),
+    ("value", "setIfAbsent", "WRITE"),
+    ("value", "setIfPresent", "WRITE"),
+    ("value", "increment", "INCREMENT"),
+    ("value", "decrement", "INCREMENT"),
+    // Hash
+    ("hash", "get", "READ"),
+    ("hash", "entries", "READ"),
+    ("hash", "values", "READ"),
+    ("hash", "hasKey", "EXISTS"),
+    ("hash", "put", "WRITE"),
+    ("hash", "putAll", "WRITE"),
+    ("hash", "delete", "DELETE"),
+    // List
+    ("list", "leftPush", "WRITE"),
+    ("list", "rightPush", "WRITE"),
+    ("list", "range", "READ"),
+    ("list", "index", "READ"),
+    ("list", "leftPop", "WRITE"),
+    ("list", "rightPop", "WRITE"),
+    // Set
+    ("set", "add", "WRITE"),
+    ("set", "members", "READ"),
+    ("set", "isMember", "READ"),
+    ("set", "remove", "DELETE"),
+    // ZSet
+    ("zset", "add", "WRITE"),
+    ("zset", "incrementScore", "INCREMENT"),
+    ("zset", "range", "READ"),
+    ("zset", "score", "READ"),
+    ("zset", "rank", "READ"),
+    ("zset", "remove", "DELETE"),
+    // Jedis / Lettuce 直连
+    ("jedis", "get", "READ"),
+    ("jedis", "set", "WRITE"),
+    ("jedis", "del", "DELETE"),
+    ("jedis", "hget", "READ"),
+    ("jedis", "hset", "WRITE"),
+    // Redisson RBucket
+    ("bucket", "get", "READ"),
+    ("bucket", "set", "WRITE"),
+    ("bucket", "isExists", "EXISTS"),
+    ("bucket", "delete", "DELETE"),
+    // Redisson RMap
+    ("map", "get", "READ"),
+    ("map", "put", "WRITE"),
+    ("map", "putAll", "WRITE"),
+    ("map", "remove", "DELETE"),
+    // Redisson RLock
+    ("lock", "lock", "LOCK"),
+    ("lock", "tryLock", "LOCK"),
+    ("lock", "forceLock", "LOCK"),
+    ("lock", "unlock", "LOCK"),
+    // Redisson RQueue / RList / RSet
+    ("queue", "offer", "WRITE"),
+    ("queue", "poll", "READ"),
+    ("queue", "peek", "READ"),
+    ("collection", "add", "WRITE"),
+    ("collection", "remove", "DELETE"),
+    ("collection", "readAll", "READ"),
+];
+
+/// 按数据结构 + 方法名查操作。`data_type` 为 unknown（直连 get/set 等无法
+/// 从调用点区分结构）时，回退到 jedis/direct 兜底规则。
+fn lookup_op(data_type: &str, method: &str) -> Option<&'static str> {
+    OPS.iter()
+        .find(|(dt, m, _)| *m == method && (*dt == data_type || (data_type == "unknown" && matches!(*dt, "jedis" | "direct"))))
+        .map(|(_, _, op)| *op)
+}
+
+/// (数据类型, 操作) 兜底分类：仅当方法名命中 unknown/jedis/direct 规则时
+/// 返回，数据结构由调用点的链式 receiver 细化。
 fn classify(method: &str) -> Option<(&'static str, &'static str)> {
-    match method {
-        // RedisTemplate 直接方法
-        "delete" => return Some(("unknown", "DELETE")),
-        "hasKey" => return Some(("unknown", "EXISTS")),
-        "expire" => return Some(("unknown", "EXPIRE")),
-        "get" | "multiGet" => return Some(("unknown", "READ")),
-        "set" | "del" => return Some(("unknown", "WRITE")),
-        // Jedis/Lettuce 直连
-        "hget" => return Some(("hash", "READ")),
-        "hset" => return Some(("hash", "WRITE")),
-        // Redisson 对象构造：操作取决于外层调用
-        "getBucket" | "getMap" | "getLock" | "getQueue" | "getList" | "getSet" => {
-            return Some(("unknown", "UNKNOWN"))
-        }
-        _ => None,
-    }
+    lookup_op("unknown", method).map(|op| ("unknown", op))
 }
 
 /// key 参数在参数列表中的下标（hash 的 put/get 前两位分别是 key 与 field）。
@@ -262,6 +331,9 @@ fn scan_method(cls: &JavaClass, m: &JavaMethod, returns: &BTreeMap<String, Strin
         }
     }
     let locals = collect_locals(&m.body, cls, returns);
+    // Redisson 两层分析：`RBucket<User> b = client.getBucket(key);` 先记下
+    // 变量 -> (数据结构, key 模板)，后续 b.set(v)/b.get() 用它定位真实 Key
+    let redisson_objs = collect_redisson_objs(&m.body, cls, returns);
     let body = &m.body;
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0usize;
@@ -299,44 +371,75 @@ fn scan_method(cls: &JavaClass, m: &JavaMethod, returns: &BTreeMap<String, Strin
         let args_end = find_close(&chars, i).unwrap_or(i);
         let args: String = chars[arg_start..args_end].iter().collect();
 
-        let mut hit: Option<(String, &'static str, String, bool)> = None; // (dataType, op, key_src, indirect)
+        let mut hit: Option<(String, &'static str, String, Option<String>)> = None; // (dataType, op, key_src, 预解析 key 模板)
         if on_chain && !name.is_empty() {
-            // receiver 里出现的第一个客户端变量
             let base = recv.split('.').next().unwrap_or("").trim();
-            let is_client = clients.contains_key(base) || base.to_lowercase().contains("redis");
-            if is_client {
-                // opsForXxx 链：数据结构从 receiver（redisTemplate.opsForValue()）推断
-                let chain_dt = [
-                    ("opsForValue()", "value"),
-                    ("opsForHash()", "hash"),
-                    ("opsForList()", "list"),
-                    ("opsForSet()", "set"),
-                    ("opsForZSet()", "zset"),
+            // 1) Redisson 对象变量：key 来自构造调用（getBucket(key)），非本调用实参
+            if let Some((dt, key_tpl)) = redisson_objs.get(base) {
+                if let Some(op) = lookup_op(dt, &name) {
+                    hit = Some((dt.clone(), op, String::new(), Some(key_tpl.clone())));
+                }
+            } else if clients.contains_key(base) || base.to_lowercase().contains("redis") {
+                // 2) Redisson 构造链：redissonClient.getBucket(key).get()
+                let ctor_dt = [
+                    ("getBucket", "bucket"),
+                    ("getMap", "map"),
+                    ("getLock", "lock"),
+                    ("getQueue", "queue"),
+                    ("getList", "collection"),
+                    ("getSet", "collection"),
                 ]
                 .iter()
-                .find(|(s, _)| recv.contains(s))
-                .map(|(_, d)| d.to_string());
-                if let Some((dt, op)) = classify(&name) {
-                    // Redisson getBucket(k).get() 等：容器类型从 receiver 细化
-                    let dt = if recv.contains("getBucket") { "bucket".to_string() }
-                        else if recv.contains("getMap") { "map".to_string() }
-                        else if recv.contains("getLock") { "lock".to_string() }
-                        else if let Some(cdt) = chain_dt { cdt.to_string() }
-                        else { dt.to_string() };
-                    hit = Some((dt, op, args, false));
+                .find(|(ctor, _)| recv.contains(&format!(".{ctor}(")))
+                .map(|(_, dt)| *dt);
+                if let Some(dt) = ctor_dt {
+                    if let Some(op) = lookup_op(dt, &name) {
+                        // key 取构造调用的实参（getBucket 里的），不是外层 get/set 的
+                        let ctor = ["getBucket", "getMap", "getLock", "getQueue", "getList", "getSet"]
+                            .iter()
+                            .find(|c| recv.contains(&format!(".{c}(")))
+                            .copied()
+                            .unwrap_or("");
+                        let key_src = extract_call_args(&recv, ctor).unwrap_or_default();
+                        hit = Some((dt.to_string(), op, key_src, None));
+                    }
+                } else {
+                    // 3) opsForXxx 链：数据结构从 receiver（redisTemplate.opsForValue()）推断
+                    let chain_dt = [
+                        ("opsForValue()", "value"),
+                        ("opsForHash()", "hash"),
+                        ("opsForList()", "list"),
+                        ("opsForSet()", "set"),
+                        ("opsForZSet()", "zset"),
+                    ]
+                    .iter()
+                    .find(|(s, _)| recv.contains(s))
+                    .map(|(_, d)| d.to_string());
+                    let resolved = if let Some(cdt) = &chain_dt {
+                        lookup_op(cdt, &name).map(|op| (cdt.to_string(), op))
+                    } else {
+                        classify(&name).map(|(dt, op)| (dt.to_string(), op))
+                    };
+                    if let Some((dt, op)) = resolved {
+                        hit = Some((dt, op, args, None));
+                    }
                 }
             }
         }
-        if let Some((data_type, op, key_src, indirect)) = hit {
+        if let Some((data_type, op, key_src, pre_resolved)) = hit {
             let (kidx, fidx) = key_field_index(&op, &data_type);
             let argv = split_args(&key_src);
             let key_arg = argv.get(kidx).cloned().unwrap_or_default();
-            if let Some((tpl, conf)) = fold_key_expr(&key_arg, &cls.constants, &locals, returns) {
+            // 预解析模板（Redisson 变量）直接用；否则现场折叠实参
+            let folded = pre_resolved
+                .map(|tpl| (tpl, "inferred"))
+                .or_else(|| fold_key_expr(&key_arg, &cls.constants, &locals, returns));
+            if let Some((tpl, conf)) = folded {
                 let field = fidx
                     .and_then(|fi| argv.get(fi).cloned())
                     .and_then(|f| fold_key_expr(&f, &cls.constants, &locals, returns).map(|(t, _)| t));
-                let line = m.line + chars[..i].iter().filter(|&&c| c == '\n').count() as u32;
-                let end_line = m.line + chars[..args_end].iter().filter(|&&c| c == '\n').count() as u32;
+                let line = m.body_start_line + chars[..i].iter().filter(|&&c| c == '\n').count() as u32;
+                let end_line = m.body_start_line + chars[..args_end].iter().filter(|&&c| c == '\n').count() as u32;
                 let id = format!("{}#{}#{}", cls.name, m.name, seq);
                 seq += 1;
                 out.push(RedisRecord {
@@ -352,7 +455,7 @@ fn scan_method(cls: &JavaClass, m: &JavaMethod, returns: &BTreeMap<String, Strin
                     owner: cls.name.clone(),
                     method: m.name.clone(),
                     confidence: conf.to_string(),
-                    indirect,
+                    indirect: false,
                 });
             }
         }
@@ -387,6 +490,50 @@ fn find_close(chars: &[char], open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// 取 `text` 中 `ctor(` 的顶层实参文本（括号平衡截取）。
+fn extract_call_args(text: &str, ctor: &str) -> Option<String> {
+    let open = text.find(&format!("{ctor}("))? + ctor.len();
+    let chars: Vec<char> = text.chars().collect();
+    let close = find_close(&chars, open)?;
+    Some(chars[open + 1..close].iter().collect())
+}
+
+/// 收集方法体内 Redisson 对象声明：`RBucket<X> b = client.getBucket(key);`
+/// -> b -> (bucket, key 模板)。同样覆盖 RMap / RLock / RQueue / RList / RSet。
+fn collect_redisson_objs(
+    body: &str,
+    cls: &JavaClass,
+    returns: &BTreeMap<String, String>,
+) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    for seg in body.split(';') {
+        let Some(ctor) = ["getBucket", "getMap", "getLock", "getQueue", "getList", "getSet"]
+            .iter()
+            .find(|c| seg.contains(&format!(".{c}(")))
+        else {
+            continue;
+        };
+        let Some(eq) = seg.find('=') else { continue };
+        let Some(var) = seg[..eq].split_whitespace().last() else { continue };
+        let var = var.trim().to_string();
+        if !is_ident(&var) {
+            continue;
+        }
+        let dt = match *ctor {
+            "getBucket" => "bucket",
+            "getMap" => "map",
+            "getLock" => "lock",
+            "getQueue" => "queue",
+            _ => "collection",
+        };
+        let key_src = extract_call_args(seg, ctor).unwrap_or_default();
+        if let Some((tpl, _)) = fold_key_expr(&key_src, &cls.constants, &BTreeMap::new(), returns) {
+            out.insert(var, (dt.to_string(), tpl));
+        }
+    }
+    out
 }
 
 /// 顶层逗号切分实参。

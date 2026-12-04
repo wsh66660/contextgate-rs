@@ -76,9 +76,15 @@ fn do_scan(root: &Path, out: &Path) -> Result<String, String> {
     let t0 = std::time::Instant::now();
     let index = scan::scan_project(root);
     store::save(&index, out).map_err(|e| format!("保存索引失败: {e}"))?;
+    let redis_reads = index.redis_records.iter().filter(|r| r.operation == "READ").count();
+    let cfg_defs = index.config_records.iter().filter(|r| r.operation == "DEFINITION").count();
+    let cfg_refs = index.config_records.iter().filter(|r| r.operation != "DEFINITION").count();
     Ok(format!(
-        "扫描完成: {} 条 SQL 记录 / {} 条调用边 / {} 条路由 / {} 个实体 -> {}（{}ms）",
+        "扫描完成: {} 条 SQL 记录 / {} 条 Redis 操作 / {} 配置定义 + {} 配置引用 / {} 条调用边 / {} 条路由 / {} 个实体 -> {}（{}ms）",
         index.records.len(),
+        index.redis_records.len(),
+        cfg_defs,
+        cfg_refs,
         index.call_graph.len(),
         index.routes.len(),
         index.entities.len(),

@@ -5,7 +5,8 @@
 //! @ConditionalOnProperty、@ConfigurationProperties（prefix + 字段）。
 
 use crate::model::ConfigRecord;
-use crate::scan::java::camel_to_snake;
+use crate::scan::java::{camel_to_snake, JavaClass};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 扫描配置文件定义（yml/properties），返回记录。
@@ -127,63 +128,83 @@ fn file_name_of(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-/// 扫描 Java 源码中的配置引用（原始文本层面，逐文件）。
-/// `files`: (相对路径, 原始源码)；`classes`: 已解析的类（用于归属与方法定位）。
-pub fn scan_config_usages(files: &[(String, String)]) -> Vec<ConfigRecord> {
+/// 扫描 Java 源码中的配置引用。复用 Java Parser 的解析结果：
+/// 方法级引用（getProperty / bind）直接扫 `JavaMethod.body`（已去注释），
+/// 精确归属到 `Class#method`；注解（@Value / @ConditionalOnProperty /
+/// @ConfigurationProperties）在去注释的类源码上扫，消除注释误报。
+pub fn scan_config_usages(
+    classes: &[JavaClass],
+    raw_by_file: &BTreeMap<String, String>,
+) -> Vec<ConfigRecord> {
     let mut out = Vec::new();
-    for (rel, src) in files {
-        scan_java_file(rel, src, &mut out);
-    }
-    out
-}
-
-fn scan_java_file(rel: &str, src: &str, out: &mut Vec<ConfigRecord>) {
-    let owner = rel
-        .rsplit('/')
-        .next()
-        .unwrap_or(rel)
-        .trim_end_matches(".java")
-        .to_string();
-    let chars: Vec<char> = src.chars().collect();
-
-    // 类级 @ConditionalOnProperty(prefix = "a", name = "b") / (value = "a.b")
-    for (key, line) in find_annotation_keys(src, "ConditionalOnProperty") {
-        out.push(rec(rel, &owner, "", key, "CONDITION", "conditional", line, &chars));
-    }
-    // @ConfigurationProperties(prefix = "app.redis") -> 类内字段展平
-    for (prefix, line) in find_config_prefixes(src, "ConfigurationProperties") {
-        for (fname, ftype) in fields_after(src, find_annotation_end(src, "ConfigurationProperties")) {
-            let variants = prop_key_variants(&prefix, &fname);
-            let key = variants.last().cloned().unwrap_or_default();
-            out.push(ConfigRecord {
-                id: format!("{rel}:{}", line),
-                key,
-                operation: "READ".into(),
-                property_type: Some(ftype),
-                file: rel.to_string(),
-                line,
-                end_line: line,
-                owner: owner.to_string(),
-                method: String::new(),
-                source: "configuration-properties".into(),
-                confidence: "inferred".into(),
-            });
+    for cls in classes {
+        // 方法体（已去注释）：引用归属到具体方法
+        for m in &cls.methods {
+            for (key, off) in find_call_string_args(&m.body, &["getProperty", "getRequiredProperty"]) {
+                out.push(rec(
+                    &cls.file,
+                    &cls.name,
+                    &m.name,
+                    key,
+                    "READ",
+                    "environment",
+                    m.body_start_line + m.body[..off].matches('\n').count() as u32,
+                ));
+            }
+            for (key, off) in find_call_string_args(&m.body, &["bind"]) {
+                out.push(rec(
+                    &cls.file,
+                    &cls.name,
+                    &m.name,
+                    key,
+                    "READ",
+                    "binder",
+                    m.body_start_line + m.body[..off].matches('\n').count() as u32,
+                ));
+            }
+        }
+        // 类级/字段级注解：在去注释的原始文本上扫（配置 key 在字符串里，保留）
+        let Some(src) = raw_by_file.get(&cls.file) else { continue };
+        let cleaned = crate::scan::java::strip_comments(src);
+        let chars: Vec<char> = src.chars().collect();
+        let _ = chars;
+        for (key, off) in find_value_keys(&cleaned) {
+            let line = line_of(&cleaned.chars().collect::<Vec<_>>(), off);
+            out.push(rec(&cls.file, &cls.name, "", key, "READ", "annotation", line));
+        }
+        for (key, line) in find_annotation_keys(&cleaned, "ConditionalOnProperty") {
+            out.push(rec(&cls.file, &cls.name, "", key, "CONDITION", "conditional", line));
+        }
+        // @ConfigurationProperties：直接用解析好的 fields，不重复解析类体
+        if cls.annotations.iter().any(|a| a == "ConfigurationProperties") {
+            let prefix = cls
+                .ann_values
+                .get("ConfigurationProperties")
+                .cloned()
+                .unwrap_or_default();
+            for (fname, ftype) in &cls.fields {
+                let variants = prop_key_variants(&prefix, fname);
+                let key = variants.first().cloned().unwrap_or_default();
+                if key.is_empty() {
+                    continue;
+                }
+                out.push(ConfigRecord {
+                    id: format!("{}:{}:{}", cls.file, cls.line, fname),
+                    key,
+                    operation: "READ".into(),
+                    property_type: Some(ftype.clone()),
+                    file: cls.file.clone(),
+                    line: cls.line,
+                    end_line: cls.line,
+                    owner: cls.name.clone(),
+                    method: String::new(),
+                    source: "configuration-properties".into(),
+                    confidence: "inferred".into(),
+                });
+            }
         }
     }
-    // @Value("${k}") / @Value("${k:default}")
-    for (key, off) in find_value_keys(src) {
-        let line = line_of(&chars, off);
-        out.push(rec(rel, &owner, "", key, "READ", "annotation", line, &chars));
-    }
-    // environment.getProperty("k") / Binder.get(env).bind("k", ...)
-    for (key, off) in find_call_string_args(src, &["getProperty", "getRequiredProperty"]) {
-        let line = line_of(&chars, off);
-        out.push(rec(rel, &owner, "", key, "READ", "environment", line, &chars));
-    }
-    for (key, off) in find_call_string_args(src, &["bind"]) {
-        let line = line_of(&chars, off);
-        out.push(rec(rel, &owner, "", key, "READ", "binder", line, &chars));
-    }
+    out
 }
 
 fn rec(
@@ -194,7 +215,6 @@ fn rec(
     operation: &str,
     source: &str,
     line: u32,
-    _chars: &[char],
 ) -> ConfigRecord {
     ConfigRecord {
         id: format!("{file}:{line}:{source}"),
@@ -348,43 +368,6 @@ fn split_names(s: &str) -> Vec<String> {
         .map(|x| x.trim().trim_matches('"').trim_matches('\'').to_string())
         .filter(|x| !x.is_empty())
         .collect()
-}
-
-/// @ConfigurationProperties 的 prefix 属性。
-fn find_config_prefixes(src: &str, ann: &str) -> Vec<(String, u32)> {
-    find_annotation_keys(src, ann)
-        .into_iter()
-        .map(|(k, l)| (k, l))
-        .collect()
-}
-
-/// 注解之后（跳过类声明行）的字段：(字段名, 类型简单名)。
-/// 简化：从注解位置起按 `;` 分段，找 `private/public Type name` 形式。
-fn fields_after(src: &str, from: usize) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let tail = &src[from..];
-    let limit = tail.find(" class ").unwrap_or(tail.len());
-    for seg in tail[..limit].split(';') {
-        let seg = seg.trim();
-        if seg.contains('(') || seg.is_empty() {
-            continue;
-        }
-        let words: Vec<&str> = seg.split_whitespace().collect();
-        if words.len() >= 2 {
-            if let Some(name) = words.last() {
-                let ty = words[words.len() - 2]
-                    .trim_start_matches("private")
-                    .trim_start_matches("public");
-                out.push((name.to_string(), ty.to_string()));
-            }
-        }
-    }
-    out
-}
-
-/// @ConfigurationProperties 注解结束的偏移（粗略：注解名位置 + 200 或行尾）。
-fn find_annotation_end(src: &str, ann: &str) -> usize {
-    src.find(&format!("@{ann}")).map(|p| p + ann.len() + 1).unwrap_or(0)
 }
 
 /// camelCase 字段 -> kebab（首选，Spring relaxed binding 规范形式），

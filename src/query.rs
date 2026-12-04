@@ -40,9 +40,47 @@ pub fn config_key_matches(rec_key: &str, query: &str) -> bool {
     rec_key == query || rec_key.starts_with(&format!("{query}."))
 }
 
+/// 调用上下文：某个 `Class#method` 的直接调用者与可达 HTTP 路由
+/// （来自统一的逆向索引，SQL/Redis/Config 共用）。
+pub struct CallContext {
+    pub direct_callers: Vec<String>,
+    pub routes: Vec<String>,
+}
+
+/// 从逆向索引解析调用上下文（index.reverse 已在 scan 时预计算 BFS）。
+pub fn resolve_call_context(index: &Index, owner: &str, method: &str) -> CallContext {
+    let key = format!("{owner}#{method}");
+    let entry = index.reverse.get(&key);
+    let routes = entry
+        .map(|e| {
+            e.routes
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect()
+        })
+        .unwrap_or_default();
+    CallContext {
+        direct_callers: entry.map(|e| e.direct_callers.clone()).unwrap_or_default(),
+        routes,
+    }
+}
+
+/// 渲染一条记录的调用链上下文（有调用者或路由才输出）。
+fn render_context(out: &mut String, ctx: &CallContext) {
+    if ctx.direct_callers.is_empty() && ctx.routes.is_empty() {
+        return;
+    }
+    if !ctx.direct_callers.is_empty() {
+        out.push_str(&format!("    ↳ 调用者: {}\n", ctx.direct_callers.join(", ")));
+    }
+    if !ctx.routes.is_empty() {
+        out.push_str(&format!("    ↳ 上游路由: {}\n", ctx.routes.join(", ")));
+    }
+}
+
 pub fn render_redis(index: &Index, sub: &str, query: &str) -> String {
     let want_op = |op: &str| match sub {
-        "writers" => op == "WRITE" || op == "INCREMENT",
+        "writers" => op == "WRITE" || op == "INCREMENT" || op == "LOCK",
         "readers" => op == "READ",
         "deletes" => op == "DELETE",
         _ => true,
@@ -69,6 +107,7 @@ pub fn render_redis(index: &Index, sub: &str, query: &str) -> String {
             r.data_type,
             r.confidence
         ));
+        render_context(&mut out, &resolve_call_context(index, &r.owner, &r.method));
     }
     out.push_str("\n说明: OPERATION | KEY | 文件:行 | 类#方法 | 数据类型 | 置信度\n");
     out
@@ -121,6 +160,9 @@ pub fn render_config(index: &Index, sub: &str, query: &str) -> String {
             "  {} | {} | {}:{} | {}#{} | {} | {}\n",
             r.operation, r.key, r.file, r.line, r.owner, r.method, r.source, r.confidence
         ));
+        if !r.method.is_empty() {
+            render_context(&mut out, &resolve_call_context(index, &r.owner, &r.method));
+        }
     }
     out.push_str("\n说明: OPERATION | KEY | 文件:行 | 类 | 方法 | 来源 | 置信度\n");
     out
