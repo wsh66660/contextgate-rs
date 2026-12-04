@@ -78,44 +78,30 @@ fn render_context(out: &mut String, ctx: &CallContext) {
     }
 }
 
-pub fn render_redis(index: &Index, sub: &str, query: &str) -> String {
-    let want_op = |op: &str| match sub {
+fn want_redis_op(sub: &str, op: &str) -> bool {
+    match sub {
         "writers" => op == "WRITE" || op == "INCREMENT",
         "readers" => op == "READ",
         "deletes" => op == "DELETE",
         "consumers" => op == "POP",
         "lockers" => op == "LOCK",
         _ => true,
-    };
+    }
+}
+
+/// Redis 命中集合（渲染与 JSON 共用）。
+pub fn redis_hits<'a>(index: &'a Index, sub: &str, query: &str) -> Vec<&'a crate::model::RedisRecord> {
     let mut hits: Vec<_> = index
         .redis_records
         .iter()
-        .filter(|r| key_matches(&r.key, query) && want_op(&r.operation))
+        .filter(|r| key_matches(&r.key, query) && want_redis_op(sub, &r.operation))
         .collect();
     hits.sort_by(|a, b| (a.key.clone(), a.file.clone(), a.line).cmp(&(b.key.clone(), b.file.clone(), b.line)));
-    if hits.is_empty() {
-        return format!("未找到 Redis Key 匹配: {query}（先对项目根运行 scan）");
-    }
-    let mut out = format!("Redis [{sub}] \"{query}\" —— {} 处:\n", hits.len());
-    for r in hits {
-        out.push_str(&format!(
-            "  {} | {} | {}:{} | {}#{} | {} | {}\n",
-            r.operation,
-            r.key,
-            r.file,
-            r.line,
-            r.owner,
-            r.method,
-            r.data_type,
-            r.confidence
-        ));
-        render_context(&mut out, &resolve_call_context(index, &r.owner, &r.method));
-    }
-    out.push_str("\n说明: OPERATION | KEY | 文件:行 | 类#方法 | 数据类型 | 置信度\n");
-    out
+    hits
 }
 
-pub fn render_config(index: &Index, sub: &str, query: &str) -> String {
+/// Config 命中集合（渲染与 JSON 共用）。
+pub fn config_hits<'a>(index: &'a Index, sub: &str, query: &str) -> Vec<&'a crate::model::ConfigRecord> {
     let records: Vec<_> = match sub {
         "undefined" => {
             // 被引用但无 DEFINITION 的 key
@@ -150,6 +136,92 @@ pub fn render_config(index: &Index, sub: &str, query: &str) -> String {
             .filter(|r| config_key_matches(&r.key, query))
             .collect(),
     };
+    records
+}
+
+pub fn render_redis(index: &Index, sub: &str, query: &str) -> String {
+    let hits = redis_hits(index, sub, query);
+    if hits.is_empty() {
+        return format!("未找到 Redis Key 匹配: {query}（先对项目根运行 scan）");
+    }
+    let mut out = format!("Redis [{sub}] \"{query}\" —— {} 处:\n", hits.len());
+    for r in hits {
+        out.push_str(&format!(
+            "  {} | {} | {}:{} | {}#{} | {} | {}\n",
+            r.operation,
+            r.key,
+            r.file,
+            r.line,
+            r.owner,
+            r.method,
+            r.data_type,
+            r.confidence
+        ));
+        render_context(&mut out, &resolve_call_context(index, &r.owner, &r.method));
+    }
+    out.push_str("\n说明: OPERATION | KEY | 文件:行 | 类#方法 | 数据类型 | 置信度\n");
+    out
+}
+
+/// Redis 查询的机器可读 JSON（`redis find --json`）。
+pub fn render_redis_json(index: &Index, sub: &str, query: &str) -> String {
+    let records: Vec<serde_json::Value> = redis_hits(index, sub, query)
+        .iter()
+        .map(|r| {
+            let ctx = resolve_call_context(index, &r.owner, &r.method);
+            serde_json::json!({
+                "operation": r.operation,
+                "key": r.key,
+                "field": r.field,
+                "expression": r.expression,
+                "dataType": r.data_type,
+                "file": r.file,
+                "line": r.line,
+                "endLine": r.end_line,
+                "owner": r.owner,
+                "method": r.method,
+                "confidence": r.confidence,
+                "directCallers": ctx.direct_callers,
+                "routes": ctx.routes,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({ "sub": sub, "query": query, "records": records });
+    serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into())
+}
+
+/// Config 查询的机器可读 JSON（`config find --json`）。
+pub fn render_config_json(index: &Index, sub: &str, query: &str) -> String {
+    let records: Vec<serde_json::Value> = config_hits(index, sub, query)
+        .iter()
+        .map(|r| {
+            let ctx = if r.method.is_empty() {
+                CallContext { direct_callers: vec![], routes: vec![] }
+            } else {
+                resolve_call_context(index, &r.owner, &r.method)
+            };
+            serde_json::json!({
+                "operation": r.operation,
+                "key": r.key,
+                "propertyType": r.property_type,
+                "file": r.file,
+                "line": r.line,
+                "endLine": r.end_line,
+                "owner": r.owner,
+                "method": r.method,
+                "source": r.source,
+                "confidence": r.confidence,
+                "directCallers": ctx.direct_callers,
+                "routes": ctx.routes,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({ "sub": sub, "query": query, "records": records });
+    serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn render_config(index: &Index, sub: &str, query: &str) -> String {
+    let records = config_hits(index, sub, query);
     if records.is_empty() {
         return match sub {
             "undefined" | "unused" => format!("config [{sub}]：无结果"),
@@ -209,4 +281,61 @@ pub fn render_source_usages(index: &Index, loc: &str) -> String {
         out.push_str("  （无直接关联记录）\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::*;
+
+    fn sample_index() -> Index {
+        let mut index = Index::new("t", "now".into());
+        index.config_records.push(ConfigRecord {
+            id: "application.properties:58".into(),
+            key: "xxl.job.logretentiondays".into(),
+            operation: "DEFINITION".into(),
+            property_type: None,
+            file: "src/main/resources/application.properties".into(),
+            line: 58,
+            end_line: 58,
+            owner: "application.properties".into(),
+            method: String::new(),
+            source: "properties".into(),
+            confidence: "exact".into(),
+        });
+        index.config_records.push(ConfigRecord {
+            id: "XxlJobAdminConfig.java:65".into(),
+            key: "xxl.job.logretentiondays".into(),
+            operation: "READ".into(),
+            property_type: None,
+            file: "src/main/java/com/xxl/job/admin/core/conf/XxlJobAdminConfig.java".into(),
+            line: 65,
+            end_line: 65,
+            owner: "XxlJobAdminConfig".into(),
+            method: String::new(),
+            source: "annotation".into(),
+            confidence: "exact".into(),
+        });
+        index
+    }
+
+    #[test]
+    fn config_json_contract() {
+        let index = sample_index();
+        let json = super::render_config_json(&index, "find", "xxl.job.logretentiondays");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["sub"], "find");
+        assert_eq!(v["records"].as_array().unwrap().len(), 2);
+        assert_eq!(v["records"][0]["key"], "xxl.job.logretentiondays");
+        assert_eq!(v["records"][0]["operation"], "DEFINITION");
+        assert_eq!(v["records"][0]["file"], "src/main/resources/application.properties");
+        assert!(v["records"][0]["directCallers"].is_array());
+    }
+
+    #[test]
+    fn config_json_empty_is_valid() {
+        let index = sample_index();
+        let json = super::render_config_json(&index, "find", "no.such.key");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 0);
+    }
 }

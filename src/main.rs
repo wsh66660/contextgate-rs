@@ -165,15 +165,25 @@ fn cmd_find(args: &[String]) {
 }
 
 /// redis find|usages|writers|readers|deletes|consumers|lockers <项目根或 index.json> "<key>"
+/// `--json` 可出现在任意位置，输出机器可读 JSON
 fn cmd_redis(args: &[String]) {
-    if args.len() < 3 {
-        eprintln!("用法: contextgate redis <find|usages|writers|readers|deletes|consumers|lockers> <项目根或 index.json> \"<key>\"");
+    let json_mode = args.iter().any(|a| a == "--json");
+    let rest: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+    if rest.len() < 2 {
+        eprintln!("用法: contextgate redis [--json] <find|usages|writers|readers|deletes|consumers|lockers> <项目根或 index.json> \"<key>\"");
         std::process::exit(1);
     }
-    let (sub, target, query) = (args[0].as_str(), &args[1], args[2..].join(" "));
+    let (sub, target, query) = (rest[0].as_str(), rest[1], rest[2..].iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" "));
     let index_path = resolve_index_path(Path::new(target));
     match load_index(&index_path) {
-        Ok(index) => println!("{}", query::render_redis(&index, sub, &query)),
+        Ok(index) => {
+            let text = if json_mode {
+                query::render_redis_json(&index, sub, &query)
+            } else {
+                query::render_redis(&index, sub, &query)
+            };
+            println!("{text}");
+        }
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
@@ -182,17 +192,27 @@ fn cmd_redis(args: &[String]) {
 }
 
 /// config find|usages|undefined|unused <项目根或 index.json> [key]
+/// `--json` 可出现在任意位置，输出机器可读 JSON
 fn cmd_config(args: &[String]) {
-    if args.len() < 2 {
-        eprintln!("用法: contextgate config <find|usages|undefined|unused> <项目根或 index.json> [key]");
+    let json_mode = args.iter().any(|a| a == "--json");
+    let rest: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+    if rest.len() < 2 {
+        eprintln!("用法: contextgate config [--json] <find|usages|undefined|unused> <项目根或 index.json> [key]");
         std::process::exit(1);
     }
-    let sub = args[0].as_str();
-    let target = &args[1];
-    let query = args.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+    let sub = rest[0].as_str();
+    let target = rest[1];
+    let query = rest.get(2..).map(|s| s.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let index_path = resolve_index_path(Path::new(target));
     match load_index(&index_path) {
-        Ok(index) => println!("{}", query::render_config(&index, sub, &query)),
+        Ok(index) => {
+            let text = if json_mode {
+                query::render_config_json(&index, sub, &query)
+            } else {
+                query::render_config(&index, sub, &query)
+            };
+            println!("{text}");
+        }
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
