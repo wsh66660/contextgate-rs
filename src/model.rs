@@ -67,6 +67,63 @@ pub struct EntityTable {
     pub file: String,
 }
 
+/// 一条 Redis Key 操作记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedisRecord {
+    /// 唯一 id：`Class#method#序号`
+    pub id: String,
+    /// key 模板：user:info:{userId}
+    pub key: String,
+    /// Hash Field 模板（仅 hash 类操作有值，与 Key 分开索引）
+    #[serde(default)]
+    pub field: Option<String>,
+    /// 原始表达式（如 `"user:info:" + userId`）
+    pub expression: String,
+    /// value / hash / list / set / zset / lock 等
+    pub data_type: String,
+    /// READ / WRITE / DELETE / EXISTS / EXPIRE / INCREMENT / UNKNOWN
+    pub operation: String,
+    pub file: String,
+    /// 调用所在行（1-based）
+    pub line: u32,
+    /// 尾行（语句分号所在行）
+    #[serde(default)]
+    pub end_line: u32,
+    /// 所属类简单名
+    pub owner: String,
+    /// 方法名
+    pub method: String,
+    /// exact / inferred / dynamic
+    pub confidence: String,
+    /// 是否通过其他方法/封装间接调用
+    pub indirect: bool,
+}
+
+/// 一条配置 Key 记录（定义或引用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigRecord {
+    /// 唯一 id
+    pub id: String,
+    /// 配置 key：app.redis.host
+    pub key: String,
+    /// DEFINITION / READ / WRITE / CONDITION
+    pub operation: String,
+    /// String / Integer / Boolean ...
+    pub property_type: Option<String>,
+    pub file: String,
+    pub line: u32,
+    #[serde(default)]
+    pub end_line: u32,
+    /// 所属类/配置文件名
+    pub owner: String,
+    /// 方法名（配置文件定义时为空串）
+    pub method: String,
+    /// annotation / environment / binder / conditional / yaml / properties
+    pub source: String,
+    /// exact / inferred / dynamic
+    pub confidence: String,
+}
+
 /// 逆向索引条目：某个 `Class#method` 的直接调用者 + 可达路由。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReverseEntry {
@@ -91,6 +148,12 @@ pub struct Index {
     pub project: String,
     pub generated_at: String,
     pub records: Vec<SqlRecord>,
+    /// Redis Key 操作记录（升级后新增，旧索引缺省为空）
+    #[serde(default)]
+    pub redis_records: Vec<RedisRecord>,
+    /// 配置 Key 记录（升级后新增，旧索引缺省为空）
+    #[serde(default)]
+    pub config_records: Vec<ConfigRecord>,
     pub call_graph: Vec<CallEdge>,
     pub routes: Vec<Route>,
     pub entities: Vec<EntityTable>,
@@ -114,6 +177,8 @@ impl Index {
             project: project.to_string(),
             generated_at,
             records: Vec::new(),
+            redis_records: Vec::new(),
+            config_records: Vec::new(),
             call_graph: Vec::new(),
             routes: Vec::new(),
             entities: Vec::new(),

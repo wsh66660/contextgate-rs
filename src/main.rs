@@ -9,6 +9,7 @@
 mod matcher;
 mod mcp;
 mod model;
+mod query;
 mod scan;
 mod sqlfeat;
 mod store;
@@ -24,6 +25,9 @@ fn main() {
     match args[0].as_str() {
         "scan" => cmd_scan(&args[1..]),
         "find" => cmd_find(&args[1..]),
+        "redis" => cmd_redis(&args[1..]),
+        "config" => cmd_config(&args[1..]),
+        "usages" => cmd_usages(&args[1..]),
         "mcp" => mcp::run(),
         "--help" | "-h" | "help" => print_usage(),
         other => {
@@ -36,13 +40,18 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "ContextGate (Rust) — SQL ↔ 源码 静态索引\n\n\
-用法:\n  contextgate scan <项目根> [-o index.json]\n  \
+        "ContextGate (Rust) — SQL / Redis / 配置 ↔ 源码 静态索引\n\n\
+用法:\n  contextgate scan <项目根> [-o index.json]   一次扫描 SQL、Redis、配置、调用图\n  \
 contextgate find <index.json 或 项目根> \"<SQL>\"\n  \
+contextgate redis <find|usages|writers|readers|deletes> <目标> \"<key>\"\n  \
+contextgate config <find|usages|undefined|unused> <目标> [key]\n  \
+contextgate usages <目标> \"<文件:行号>\"      源码位置反查关联资源\n  \
 contextgate mcp            （MCP stdio server）\n\n\
 示例:\n  \
 contextgate scan examples/demo-project\n  \
-contextgate find examples/demo-project \"UPDATE users SET wallet_balance = 100.5 WHERE id = 42\""
+contextgate find examples/demo-project \"UPDATE users SET wallet_balance = 100.5 WHERE id = 42\"\n  \
+contextgate redis writers examples/demo-project \"user:info:{{userId}}\"\n  \
+contextgate config undefined examples/demo-project"
     );
 }
 
@@ -146,4 +155,66 @@ fn cmd_find(args: &[String]) {
             std::process::exit(1);
         }
     }
+}
+
+/// redis find|usages|writers|readers|deletes <项目根或 index.json> "<key>"
+fn cmd_redis(args: &[String]) {
+    if args.len() < 3 {
+        eprintln!("用法: contextgate redis <find|usages|writers|readers|deletes> <项目根或 index.json> \"<key>\"");
+        std::process::exit(1);
+    }
+    let (sub, target, query) = (args[0].as_str(), &args[1], args[2..].join(" "));
+    let index_path = resolve_index_path(Path::new(target));
+    match load_index(&index_path) {
+        Ok(index) => println!("{}", query::render_redis(&index, sub, &query)),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// config find|usages|undefined|unused <项目根或 index.json> [key]
+fn cmd_config(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("用法: contextgate config <find|usages|undefined|unused> <项目根或 index.json> [key]");
+        std::process::exit(1);
+    }
+    let sub = args[0].as_str();
+    let target = &args[1];
+    let query = args.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+    let index_path = resolve_index_path(Path::new(target));
+    match load_index(&index_path) {
+        Ok(index) => println!("{}", query::render_config(&index, sub, &query)),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// usages <项目根或 index.json> "文件:行号" —— 源码位置反查关联资源
+fn cmd_usages(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("用法: contextgate usages <项目根或 index.json> \"<文件:行号>\"");
+        std::process::exit(1);
+    }
+    let index_path = resolve_index_path(Path::new(&args[0]));
+    match load_index(&index_path) {
+        Ok(index) => println!("{}", query::render_source_usages(&index, &args[1])),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn load_index(index_path: &Path) -> Result<model::Index, String> {
+    if !index_path.is_file() {
+        return Err(format!(
+            "索引不存在: {}（先对项目根运行 scan）",
+            index_path.display()
+        ));
+    }
+    store::load(index_path).map_err(|e| format!("加载索引失败: {e}"))
 }

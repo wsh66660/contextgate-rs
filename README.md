@@ -1,6 +1,6 @@
 # contextgate
 
-**SQL ↔ 源码 静态索引**：扫描 Spring Boot + MyBatis 项目，把实际执行的 SQL 反查回源码位置（文件、行号、`Class#method`、调用者与上游路由）。
+**Source Intelligence Engine**：SQL / Redis Key / 配置 Key ↔ 源码 静态索引。扫描 Spring Boot + MyBatis 项目，把实际执行的 SQL 反查回源码位置（文件、行号、`Class#method`、调用者与上游路由），并建立 Redis Key 读写删除、配置 Key 定义引用的完整索引。
 
 当应用不可运行、或你手里只有一条慢 SQL 日志时，contextgate 让你不再逐行翻代码：一条 SQL 进，源码位置出。
 
@@ -16,7 +16,20 @@ $ contextgate find my-spring-app "UPDATE users SET wallet_balance = 100.5 WHERE 
    依据: 操作类型一致（UPDATE）；固定文本片段 2/2 命中（100%）；表匹配 100%；列匹配 100%
 ```
 
+```
+$ contextgate redis find my-spring-app "user:info:10086"
+
+Redis [find] "user:info:10086" —— 5 处:
+  EXISTS | user:info:{id} | ...:39 | UserCacheService#hasUser | unknown | inferred
+  READ | user:info:{userId} | ...:24 | UserCacheService#getUser | value | inferred
+  WRITE | user:info:{userId} | ...:30 | UserCacheService#saveUser | value | inferred
+  EXPIRE | user:info:{userId} | ...:31 | UserCacheService#saveUser | unknown | inferred
+  DELETE | user:info:{userId} | ...:35 | UserCacheService#deleteUser | unknown | inferred
+```
+
 ## 特性
+
+**SQL 索引**
 
 - **归一化匹配引擎**：索引侧（源码模板）与查询侧（实际执行的 SQL）走同一套归一化——字符串/数字字面量、`#{}`、`${}`、`?` 统一折叠，`alias.col` 限定符统一剥前缀。核心信号是**固定文本片段召回**：执行 SQL 按 `?` 切出的固定片段必须逐字出现在源码模板中（模板是执行 SQL 的超集），辅以操作类型门控、表+别名、列包含度、结构相似度，让 SELECT 查询不会命中 INSERT 代码这类跨类型误报
 - **全发射点覆盖**：
@@ -24,7 +37,23 @@ $ contextgate find my-spring-app "UPDATE users SET wallet_balance = 100.5 WHERE 
   - MyBatis XML 语句（`<if>` / `<foreach>` / `<set>` 等动态标签拍平为形状）
   - JdbcTemplate 裸 SQL（字面量拼接 + 类级常量折叠 + 方法内局部 `String` 变量传播，不可解析成分折 `?`）
   - MyBatis-Plus 内置方法（`selectById` / `list` 等保守全列记录，`ServiceImpl<M,T>` 泛型基类绑定表归因）
-- **源码定位**：每条命中带 `file:line`、`Class#method`、直接调用者、可达 HTTP 路由
+
+**Redis 索引**
+
+- **操作点识别**：RedisTemplate / StringRedisTemplate / Redisson / Jedis / Lettuce 直连，含 `opsForValue/Hash/List/Set/ZSet` �式调用；结合字段类型与变量名识别客户端，`map.get(key)` 不会误报
+- **Key 表达式传播**：字面量、类级常量（`USER_KEY + id`）、`String.format`（`%s` 折 `{}`）、方法内局部 `String` 变量、同类单 return 包装方法（`buildKey(userId)` → `user:info:{id}`）统一折叠为 Key 模板
+- **读写删除区分**：READ / WRITE / DELETE / EXISTS / EXPIRE / INCREMENT / UNKNOWN，支持「这个 Key 在哪个接口写入」「有没有读而无写」类问题
+- **置信度分级**：exact / inferred / dynamic，不确定的结果不伪装成精确 Key
+
+**配置索引**
+
+- **定义侧**：`application*/bootstrap*` 的 YAML（层级展平）与 properties
+- **引用侧**：`@Value("${k}")`、`Environment.getProperty`、`Binder.bind`、`@ConditionalOnProperty`、`@ConfigurationProperties`（字段 camelCase → kebab）
+- **反向审计**：`config undefined` 找被引用但无定义的 key，`config unused` 找未被引用的定义
+
+**通用能力**
+
+- **源码定位**：每条命中带 `file:line`、`Class#method`、直接调用者、可达 HTTP 路由；`usages 文件:行号` 从源码位置反查关联的 SQL / Redis / 配置
 - **零运行时依赖**：纯静态扫描，单文件二进制，秒级出索引
 - **可持久化索引**：JSON 格式，可入库、可增量重建、可被任意工具消费
 
@@ -54,15 +83,30 @@ cd contextgate-rs && cargo build --release
 
 ```bash
 # 1. 扫描项目，生成索引（默认 <项目根>/.contextgate/index.json）
+#    一次扫描 SQL、Redis、配置、调用图
 contextgate scan <项目根> [-o index.json]
 
 # 2. 用实际执行的 SQL 反查源码位置
 contextgate find <项目根> "<SQL>"
 # 也接受 index.json 路径：
 contextgate find <项目根>/.contextgate/index.json "<SQL>"
+
+# 3. Redis Key 查询：具体值（user:info:10086）或模板（user:info:{userId}）均可
+contextgate redis find   <项目根> "<key>"
+contextgate redis usages <项目根> "<key>"
+contextgate redis writers <项目根> "<key>"    # readers / deletes 同理
+
+# 4. 配置 Key 查询
+contextgate config find     <项目根> "app.redis.host"   # 定义 + 引用
+contextgate config usages   <项目根> "app.redis.host"   # 仅引用
+contextgate config undefined <项目根>                  # 被引用但无定义
+contextgate config unused   <项目根>                    # 定义了但没人用
+
+# 5. 源码位置反查：这个位置关联哪些 SQL / Redis / 配置
+contextgate usages <项目根> "src/main/java/com/demo/UserService.java:24"
 ```
 
-代码变更后重新 `scan` 一次即可刷新索引（秒级）。
+代码变更后重新 `scan` 一次即可刷新索引（秒级）。旧版索引 JSON（无 redis/config 字段）升级后可直接读取，不强制重新生成。
 
 > **服务端集成**：CI 流水线扫描上传 + Spring Boot/MySQL 提供 find 接口的完整对接方案
 > （gzip 传输、索引瘦身与去重、多实例缓存、`find --json` 契约）请向仓库维护者索取
@@ -153,7 +197,32 @@ contextgate find <项目根>/.contextgate/index.json "<SQL>"
   "call_graph": [ { "caller": "A#m1", "callee": "B#m2" } ],
   "routes": [ { "method": "GET", "path": "/api/v1/...", "controller": "...", "handler": "..." } ],
   "entities": [ { "entity": "User", "table": "users", "file": "..." } ],
-  "reverse": { "UserMapper#addBalance": { "direct_callers": [...], "routes": [...] } }
+  "reverse": { "UserMapper#addBalance": { "direct_callers": [...], "routes": [...] } },
+  "redis_records": [
+    {
+      "key": "user:info:{userId}",        // Key 模板
+      "field": null,                      // Hash Field 模板（仅 hash 操作）
+      "expression": "USER_KEY_PREFIX + userId",
+      "data_type": "value",               // value/hash/list/set/zset/bucket/...
+      "operation": "WRITE",               // READ/WRITE/DELETE/EXISTS/EXPIRE/INCREMENT
+      "file": "src/main/java/.../UserService.java",
+      "line": 17,
+      "owner": "UserService",
+      "method": "saveUser",
+      "confidence": "inferred",           // exact/inferred/dynamic
+      "indirect": false
+    }
+  ],
+  "config_records": [
+    {
+      "key": "app.redis.host",
+      "operation": "DEFINITION",          // DEFINITION/READ/CONDITION
+      "file": "src/main/resources/application.yml",
+      "line": 3,
+      "owner": "application.yml",
+      "source": "yaml"                    // yaml/properties/annotation/environment/binder/conditional
+    }
+  ]
 }
 ```
 
@@ -163,14 +232,17 @@ contextgate find <项目根>/.contextgate/index.json "<SQL>"
 
 ```
 src/
-├── main.rs       # CLI：scan / find
-├── model.rs      # 数据模型（SqlRecord / CallEdge / Route / Index）
+├── main.rs       # CLI：scan / find / redis / config / usages
+├── model.rs      # 数据模型（SqlRecord / RedisRecord / ConfigRecord / Index）
 ├── scan/
 │   ├── mod.rs    # 扫描编排 + 逆向索引（调用图 BFS → 路由）
 │   ├── java.rs   # Java 扫描（类/字段/方法/常量/注解，线性扫描无回溯）
-│   └── xml.rs    # MyBatis XML 解析 + 注解 SQL/路由补扫
+│   ├── xml.rs    # MyBatis XML 解析 + 注解 SQL/路由补扫
+│   ├── redis.rs  # Redis Analyzer：操作识别 + Key 表达式传播
+│   └── config.rs # Config Analyzer：YAML/properties 定义 + @Value/@ConfigurationProperties 引用
 ├── sqlfeat.rs    # SQL 归一化：skeleton_text、字面量折叠、表/列/别名提取、片段召回
 ├── matcher.rs    # 打分匹配 + 结果渲染
+├── query.rs      # Redis / Config / 源码位置查询渲染（CLI 与 MCP 共用）
 └── store.rs      # 索引 JSON 读写
 ```
 
@@ -224,8 +296,11 @@ contextgate mcp   # 启动后监听 stdin，把两个 tool 暴露给 MCP 客户�
 
 | Tool | 参数 | 说明 |
 |---|---|---|
-| `contextgate_scan` | `project_root`（可选 `out`） | 扫描项目建索引，秒级返回摘要 |
-| `contextgate_find` | `target`（项目根或 index.json 路径）、`sql`（原样粘贴） | 反查源码位置，返回渲染文本 |
+| `contextgate_scan` | `project_root`（可选 `out`） | 扫描项目建索引（SQL/Redis/配置/调用图），秒级返回摘要 |
+| `contextgate_find` | `target`、`sql`（原样粘贴） | 用实际执行的 SQL 反查源码位置 |
+| `contextgate_redis_find` | `target`、`key`（可选 `sub`：find/usages/writers/readers/deletes） | 按 Redis Key（具体值或模板）查询读写删除位置 |
+| `contextgate_config_find` | `target`、`key`（可选 `sub`：find/usages/undefined/unused） | 查询配置 Key 定义与引用 |
+| `contextgate_source_usages` | `target`、`location`（文件:行号） | 从源码位置反查关联的 SQL / Redis / 配置 |
 
 MCP 客户端配置（Claude Desktop `claude_desktop_config.json` / Cursor `mcp.json` / atomcode 的 MCP 配置，结构一致）：
 
@@ -240,7 +315,7 @@ MCP 客户端配置（Claude Desktop `claude_desktop_config.json` / Cursor `mcp.
 }
 ```
 
-重启 agent 后它会看到两个 tool。tool 描述里写清了调用时机与「SQL 原样粘贴」的约束，agent 才能在对的场景主动使用——描述质量直接决定调用率。若要用 Skill 进一步约束解读方式，把路线 A 的 `slow-sql-locator` Skill 一起装上。
+重启 agent 后它会看到五个 tool。tool 描述里写清了调用时机与「SQL 原样粘贴」的约束，agent 才能在对的场景主动使用——描述质量直接决定调用率。若要用 Skill 进一步约束解读方式，把路线 A 的 `slow-sql-locator` Skill 一起装上。
 
 协议实现见 `src/mcp.rs`：支持 `initialize` / `tools/list` / `tools/call` / `ping`，tool 执行失败按协议以 `isError` 结果返回（客户端可直接把错误展示给模型）。
 
@@ -250,6 +325,8 @@ MCP 客户端配置（Claude Desktop `claude_desktop_config.json` / Cursor `mcp.
 - MyBatis-Plus 内置方法给的是「全列触碰」保守上界（`*`）
 - 未覆盖（后续版本）：Wrapper 链式条件还原、Example 动态条件、跨类常量三链折叠、Feign 跨服务调用边
 - 正则/线性扫描而非完整 AST：极端代码形态（泛型嵌套超过两层等）可能漏识别
+- Redis Analyzer：Lua 脚本、Spring Cache 注解（`@Cacheable`）、反射调用、运行时动态生成 Key 未覆盖；Key 模板相同不代表运行时 Key 相同（`{userId}` 占位为变量名，跨方法参数传播为后续增强）
+- Config Analyzer：动态 Key（`getProperty(configKey)` 变量形态）、`@ConfigurationProperties` 嵌套类/集合/Map 绑定未覆盖
 
 ## 背景
 

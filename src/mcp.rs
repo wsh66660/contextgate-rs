@@ -10,12 +10,12 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-/// 两个 tool 的定义（含 JSON Schema，供客户端渲染参数表单）。
+/// MCP tool 定义（含 JSON Schema，供客户端渲染参数表单）。
 fn tool_defs() -> Value {
     json!([
     {
         "name": "contextgate_scan",
-        "description": "扫描 Spring Boot + MyBatis 项目，构建 SQL↔源码索引（.contextgate/index.json）。调用 contextgate_find 前需先执行；代码变更后重新执行。秒级完成，不编译项目、不连数据库。",
+        "description": "扫描 Spring Boot + MyBatis 项目，构建 SQL/Redis/配置↔源码索引（.contextgate/index.json）。调用查询类 tool 前需先执行；代码变更后重新执行。秒级完成，不编译项目、不连数据库。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -34,6 +34,44 @@ fn tool_defs() -> Value {
                 "sql": { "type": "string", "description": "实际执行的 SQL（原样）" }
             },
             "required": ["target", "sql"]
+        }
+    },
+    {
+        "name": "contextgate_redis_find",
+        "description": "根据 Redis Key 查询源码：具体 key（user:info:10086）或模板（user:info:{userId}）均可，返回读写删除位置、类#方法、置信度。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "description": "项目根目录或 index.json 路径" },
+                "key": { "type": "string", "description": "Redis key（具体值或模板）" },
+                "sub": { "type": "string", "enum": ["find", "usages", "writers", "readers", "deletes"], "description": "查询类型，默认 find" }
+            },
+            "required": ["target", "key"]
+        }
+    },
+    {
+        "name": "contextgate_config_find",
+        "description": "查询配置 Key 的定义与引用：application*.yml/properties 定义、@Value、Environment.getProperty、Binder、@ConditionalOnProperty、@ConfigurationProperties。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "description": "项目根目录或 index.json 路径" },
+                "key": { "type": "string", "description": "配置 key，如 app.redis.host（支持层级前缀）" },
+                "sub": { "type": "string", "enum": ["find", "usages", "undefined", "unused"], "description": "查询类型，默认 find" }
+            },
+            "required": ["target"]
+        }
+    },
+    {
+        "name": "contextgate_source_usages",
+        "description": "从源码位置（文件:行号）反查该位置关联的 SQL、Redis Key 与配置 Key。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "description": "项目根目录或 index.json 路径" },
+                "location": { "type": "string", "description": "源码位置，如 src/UserService.java:12" }
+            },
+            "required": ["target", "location"]
         }
     }
     ])
@@ -116,6 +154,29 @@ fn handle_tool_call(msg: &Value) -> Result<Value, String> {
             let target = PathBuf::from(target);
             let index_path = crate::resolve_index_path(&target);
             Ok(call(crate::do_find(&index_path, sql)))
+        }
+        "contextgate_redis_find" => {
+            let target = str_arg(&args, "target").ok_or("缺少参数 target（项目根或 index.json 路径）")?;
+            let key = str_arg(&args, "key").ok_or("缺少参数 key（Redis key）")?;
+            let sub = str_arg(&args, "sub").unwrap_or("find");
+            let index_path = crate::resolve_index_path(&PathBuf::from(target));
+            let index = crate::store::load(&index_path).map_err(|e| format!("加载索引失败: {e}"))?;
+            Ok(call(Ok(crate::query::render_redis(&index, sub, key))))
+        }
+        "contextgate_config_find" => {
+            let target = str_arg(&args, "target").ok_or("缺少参数 target（项目根或 index.json 路径）")?;
+            let key = str_arg(&args, "key").unwrap_or("");
+            let sub = str_arg(&args, "sub").unwrap_or("find");
+            let index_path = crate::resolve_index_path(&PathBuf::from(target));
+            let index = crate::store::load(&index_path).map_err(|e| format!("加载索引失败: {e}"))?;
+            Ok(call(Ok(crate::query::render_config(&index, sub, key))))
+        }
+        "contextgate_source_usages" => {
+            let target = str_arg(&args, "target").ok_or("缺少参数 target（项目根或 index.json 路径）")?;
+            let location = str_arg(&args, "location").ok_or("缺少参数 location（文件:行号）")?;
+            let index_path = crate::resolve_index_path(&PathBuf::from(target));
+            let index = crate::store::load(&index_path).map_err(|e| format!("加载索引失败: {e}"))?;
+            Ok(call(Ok(crate::query::render_source_usages(&index, location))))
         }
         other => Err(format!("unknown tool: {other}")),
     }
