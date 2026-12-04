@@ -52,8 +52,9 @@ const OPS: &[(&str, &str, &str)] = &[
     ("list", "rightPush", "WRITE"),
     ("list", "range", "READ"),
     ("list", "index", "READ"),
-    ("list", "leftPop", "WRITE"),
-    ("list", "rightPop", "WRITE"),
+    // 弹出是「读取并删除」的消费语义，独立于 READ/WRITE
+    ("list", "leftPop", "POP"),
+    ("list", "rightPop", "POP"),
     // Set
     ("set", "add", "WRITE"),
     ("set", "members", "READ"),
@@ -89,7 +90,8 @@ const OPS: &[(&str, &str, &str)] = &[
     ("lock", "unlock", "LOCK"),
     // Redisson RQueue / RList / RSet
     ("queue", "offer", "WRITE"),
-    ("queue", "poll", "READ"),
+    // 消费队列元素也是 POP 语义，不是普通读取
+    ("queue", "poll", "POP"),
     ("queue", "peek", "READ"),
     ("collection", "add", "WRITE"),
     ("collection", "remove", "DELETE"),
@@ -128,7 +130,17 @@ pub fn scan_redis(classes: &[JavaClass]) -> Vec<RedisRecord> {
         }
     }
     out.sort_by(|a, b| (a.file.clone(), a.line, a.id.clone()).cmp(&(b.file.clone(), b.line, b.id.clone())));
-    out.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.key == b.key && a.operation == b.operation);
+    // 同一行可能有多个不同操作（Hash field 不同、数据结构不同），完整字段去重
+    out.dedup_by(|a, b| {
+        a.file == b.file
+            && a.line == b.line
+            && a.owner == b.owner
+            && a.method == b.method
+            && a.key == b.key
+            && a.field == b.field
+            && a.data_type == b.data_type
+            && a.operation == b.operation
+    });
     out
 }
 
@@ -293,29 +305,79 @@ fn split_top_plus(expr: &str) -> Vec<String> {
     out
 }
 
-/// 收集方法体内 `String name = EXPR;` 局部变量（顺序扫描，按出现顺序求值）。
+/// 轻量变量环境：顺序求值 + 重赋值覆盖 + 块级作用域。
+/// - `String name = expr;` 声明并绑定；
+/// - `name = expr;`（左侧为裸标识符且已绑定）重赋值覆盖；
+/// - 进入 `{` 保存快照，退出 `}` 还原——块内同名变量遮蔽不会泄漏到块外。
 fn collect_locals(body: &str, cls: &JavaClass, returns: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut locals: BTreeMap<String, String> = BTreeMap::new();
-    for seg in body.split(';') {
-        let seg = seg.trim();
-        let Some(eq) = seg.find('=') else { continue };
-        let head = &seg[..eq];
-        let rhs = &seg[eq + 1..];
-        // 去掉前导 `final` / 类型：取类型段最后一个词作为变量名前的一个词……
-        // 简化：`String name` 或 `String name` 前有 final；类型必须是 String 才参与 key 拼接
-        let words: Vec<&str> = head.split_whitespace().collect();
-        if words.len() < 2 {
-            continue;
+    let mut scope_stack: Vec<BTreeMap<String, String>> = Vec::new();
+    // 按语句切分：以 ; / { / } 为界，记录界符
+    let mut stmt = String::new();
+    let mut in_str = false;
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0usize;
+    while i <= chars.len() {
+        let (c, done) = if i < chars.len() { (chars[i], false) } else { (';', true) };
+        i += 1;
+        if !done {
+            if in_str {
+                stmt.push(c);
+                if c == '\\' && i < chars.len() {
+                    stmt.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    in_str = true;
+                    stmt.push(c);
+                    continue;
+                }
+                ';' | '{' | '}' => { /* 语句边界，下方统一处理 */ }
+                _ => {
+                    stmt.push(c);
+                    continue;
+                }
+            }
         }
-        if !(words.iter().any(|w| *w == "String") && words.iter().any(|w| *w == "final" || is_ident(w))) {
-            continue;
-        }
-        let name = words[words.len() - 1];
-        if !is_ident(name) {
-            continue;
-        }
-        if let Some((tpl, _)) = fold_key_expr(rhs, &cls.constants, &locals, returns) {
-            locals.insert(name.to_string(), tpl);
+        let seg = std::mem::take(&mut stmt);
+        let boundary = if done { ';' } else { c };
+        match boundary {
+            '{' => {
+                scope_stack.push(locals.clone());
+            }
+            '}' => {
+                // 还原到进入块前：块内声明/覆盖一并撤销
+                if let Some(outer) = scope_stack.pop() {
+                    locals = outer;
+                }
+            }
+            _ => {
+                let Some(eq) = seg.find('=') else { continue };
+                let head = seg[..eq].trim();
+                let rhs = &seg[eq + 1..];
+                let words: Vec<&str> = head.split_whitespace().collect();
+                if words.len() >= 2 && words.iter().any(|w| *w == "String") {
+                    // 声明：String name = expr（可含 final）
+                    let name = words[words.len() - 1];
+                    if is_ident(name) {
+                        if let Some((tpl, _)) = fold_key_expr(rhs, &cls.constants, &locals, returns) {
+                            locals.insert(name.to_string(), tpl);
+                        }
+                    }
+                } else if words.len() == 1 && is_ident(head) && locals.contains_key(head) {
+                    // 重赋值：覆盖既有绑定
+                    if let Some((tpl, _)) = fold_key_expr(rhs, &cls.constants, &locals, returns) {
+                        locals.insert(head.to_string(), tpl);
+                    }
+                }
+            }
         }
     }
     locals

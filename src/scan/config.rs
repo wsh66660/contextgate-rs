@@ -166,42 +166,23 @@ pub fn scan_config_usages(
         // 类级/字段级注解：在去注释的原始文本上扫（配置 key 在字符串里，保留）
         let Some(src) = raw_by_file.get(&cls.file) else { continue };
         let cleaned = crate::scan::java::strip_comments(src);
-        let chars: Vec<char> = src.chars().collect();
-        let _ = chars;
         for (key, off) in find_value_keys(&cleaned) {
-            let line = line_of(&cleaned.chars().collect::<Vec<_>>(), off);
+            // off 是 str.find 得到的 UTF-8 字节偏移，直接按字节切片数换行
+            let line = cleaned[..off].matches('\n').count() as u32 + 1;
             out.push(rec(&cls.file, &cls.name, "", key, "READ", "annotation", line));
         }
         for (key, line) in find_annotation_keys(&cleaned, "ConditionalOnProperty") {
             out.push(rec(&cls.file, &cls.name, "", key, "CONDITION", "conditional", line));
         }
-        // @ConfigurationProperties：直接用解析好的 fields，不重复解析类体
+        // @ConfigurationProperties：直接用解析好的 fields，不重复解析类体；
+        // 字段类型是项目内其它类（嵌套绑定）时递归展开属性路径
         if cls.annotations.iter().any(|a| a == "ConfigurationProperties") {
             let prefix = cls
                 .ann_values
                 .get("ConfigurationProperties")
                 .cloned()
                 .unwrap_or_default();
-            for (fname, ftype) in &cls.fields {
-                let variants = prop_key_variants(&prefix, fname);
-                let key = variants.first().cloned().unwrap_or_default();
-                if key.is_empty() {
-                    continue;
-                }
-                out.push(ConfigRecord {
-                    id: format!("{}:{}:{}", cls.file, cls.line, fname),
-                    key,
-                    operation: "READ".into(),
-                    property_type: Some(ftype.clone()),
-                    file: cls.file.clone(),
-                    line: cls.line,
-                    end_line: cls.line,
-                    owner: cls.name.clone(),
-                    method: String::new(),
-                    source: "configuration-properties".into(),
-                    confidence: "inferred".into(),
-                });
-            }
+            resolve_properties(&prefix, cls, classes, &mut std::collections::HashSet::new(), &mut out);
         }
     }
     out
@@ -229,6 +210,46 @@ fn rec(
         source: source.into(),
         confidence: "exact".into(),
     }
+}
+
+/// 递归解析 ConfigurationProperties 属性路径：
+/// 叶子字段生成 READ 记录；字段类型命中项目内其它类（嵌套对象，含
+/// 内部静态类）时以 `prefix.field` 为新前缀递归展开（visited 防环）。
+fn resolve_properties(
+    prefix: &str,
+    cls: &JavaClass,
+    classes: &[JavaClass],
+    visited: &mut std::collections::HashSet<String>,
+    out: &mut Vec<ConfigRecord>,
+) {
+    if !visited.insert(cls.name.clone()) {
+        return;
+    }
+    for (fname, ftype) in &cls.fields {
+        let variants = prop_key_variants(prefix, fname);
+        let key = variants.first().cloned().unwrap_or_default();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(nested) = classes.iter().find(|c| &c.name == ftype) {
+            resolve_properties(&key, nested, classes, visited, out);
+        } else {
+            out.push(ConfigRecord {
+                id: format!("{}:{}:{}", cls.file, cls.line, key),
+                key,
+                operation: "READ".into(),
+                property_type: Some(ftype.clone()),
+                file: cls.file.clone(),
+                line: cls.line,
+                end_line: cls.line,
+                owner: cls.name.clone(),
+                method: String::new(),
+                source: "configuration-properties".into(),
+                confidence: "inferred".into(),
+            });
+        }
+    }
+    visited.remove(&cls.name);
 }
 
 fn line_of(chars: &[char], off: usize) -> u32 {
@@ -281,7 +302,8 @@ fn find_annotation_keys(src: &str, ann: &str) -> Vec<(String, u32)> {
     out
 }
 
-/// `@Value("${k}")` 的 key 与偏移。
+/// `@Value("...")` 的 key 与偏移：字符串中全部 `${...}` 占位符
+/// （`@Value("${a}:${b}")` -> a、b；`:default` 默认值折掉）。
 fn find_value_keys(src: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let mut rest = src;
@@ -293,8 +315,16 @@ fn find_value_keys(src: &str) -> Vec<(String, usize)> {
             if let Some(lit_end) = tail[open..].find(')') {
                 let inner = &tail[open..open + lit_end];
                 if let Some(lit) = crate::scan::java::first_string_literal(inner) {
-                    if let Some(k) = extract_placeholder(&lit) {
-                        out.push((k, abs));
+                    // ${...} 占位符；SpEL 形式 #{environment.getProperty('k')} 单独识别
+                    if lit.starts_with("#{") {
+                        let inner_expr = lit.trim_start_matches("#{" ).trim_end_matches('}');
+                        for (k, _) in find_call_string_args(inner_expr, &["getProperty"]) {
+                            out.push((k, abs));
+                        }
+                    } else {
+                        for k in extract_placeholders(&lit) {
+                            out.push((k, abs));
+                        }
                     }
                 }
                 base = abs + open + lit_end;
@@ -333,11 +363,21 @@ fn find_call_string_args(src: &str, methods: &[&str]) -> Vec<(String, usize)> {
     out
 }
 
-/// `${...}` 中的 key（含默认值折掉 :default）。
-fn extract_placeholder(s: &str) -> Option<String> {
-    let inner = s.trim().strip_prefix("${")?.strip_suffix('}')?;
-    let key = inner.split(':').next().unwrap_or(inner);
-    Some(key.trim().to_string())
+/// 提取字符串中全部 `${...}` 占位符的 key（默认值部分折掉）。
+/// `@Value("${app.host}:${app.port}")` -> ["app.host", "app.port"]。
+fn extract_placeholders(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(p) = rest.find("${") {
+        let Some(close) = rest[p..].find('}') else { break };
+        let inner = &rest[p + 2..p + close];
+        let key = inner.split(':').next().unwrap_or(inner).trim();
+        if !key.is_empty() {
+            out.push(key.to_string());
+        }
+        rest = &rest[p + close + 1..];
+    }
+    out
 }
 
 fn attr_value(inner: &str, attr: &str) -> Option<String> {

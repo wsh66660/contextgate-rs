@@ -80,9 +80,10 @@ fn do_scan(root: &Path, out: &Path) -> Result<String, String> {
     let cfg_defs = index.config_records.iter().filter(|r| r.operation == "DEFINITION").count();
     let cfg_refs = index.config_records.iter().filter(|r| r.operation != "DEFINITION").count();
     Ok(format!(
-        "扫描完成: {} 条 SQL 记录 / {} 条 Redis 操作 / {} 配置定义 + {} 配置引用 / {} 条调用边 / {} 条路由 / {} 个实体 -> {}（{}ms）",
+        "扫描完成: {} 条 SQL 记录 / {} 条 Redis 操作（{} 读）/ {} 配置定义 + {} 配置引用 / {} 条调用边 / {} 条路由 / {} 个实体 -> {}（{}ms）",
         index.records.len(),
         index.redis_records.len(),
+        redis_reads,
         cfg_defs,
         cfg_refs,
         index.call_graph.len(),
@@ -163,10 +164,10 @@ fn cmd_find(args: &[String]) {
     }
 }
 
-/// redis find|usages|writers|readers|deletes <项目根或 index.json> "<key>"
+/// redis find|usages|writers|readers|deletes|consumers|lockers <项目根或 index.json> "<key>"
 fn cmd_redis(args: &[String]) {
     if args.len() < 3 {
-        eprintln!("用法: contextgate redis <find|usages|writers|readers|deletes> <项目根或 index.json> \"<key>\"");
+        eprintln!("用法: contextgate redis <find|usages|writers|readers|deletes|consumers|lockers> <项目根或 index.json> \"<key>\"");
         std::process::exit(1);
     }
     let (sub, target, query) = (args[0].as_str(), &args[1], args[2..].join(" "));

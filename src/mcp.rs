@@ -44,7 +44,7 @@ fn tool_defs() -> Value {
             "properties": {
                 "target": { "type": "string", "description": "项目根目录或 index.json 路径" },
                 "key": { "type": "string", "description": "Redis key（具体值或模板）" },
-                "sub": { "type": "string", "enum": ["find", "usages", "writers", "readers", "deletes"], "description": "查询类型，默认 find" }
+                "sub": { "type": "string", "enum": ["find", "usages", "writers", "readers", "deletes", "consumers", "lockers"], "description": "查询类型，默认 find" }
             },
             "required": ["target", "key"]
         }

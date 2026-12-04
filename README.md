@@ -95,6 +95,8 @@ contextgate find <项目根>/.contextgate/index.json "<SQL>"
 contextgate redis find   <项目根> "<key>"
 contextgate redis usages <项目根> "<key>"
 contextgate redis writers <项目根> "<key>"    # readers / deletes 同理
+contextgate redis consumers <项目根> "<key>"  # 队列/列表消费（POP）
+contextgate redis lockers <项目根> "<key>"    # 分布式锁（LOCK）
 
 # 4. 配置 Key 查询
 contextgate config find     <项目根> "app.redis.host"   # 定义 + 引用
@@ -298,7 +300,7 @@ contextgate mcp   # 启动后监听 stdin，把两个 tool 暴露给 MCP 客户�
 |---|---|---|
 | `contextgate_scan` | `project_root`（可选 `out`） | 扫描项目建索引（SQL/Redis/配置/调用图），秒级返回摘要 |
 | `contextgate_find` | `target`、`sql`（原样粘贴） | 用实际执行的 SQL 反查源码位置 |
-| `contextgate_redis_find` | `target`、`key`（可选 `sub`：find/usages/writers/readers/deletes） | 按 Redis Key（具体值或模板）查询读写删除位置 |
+| `contextgate_redis_find` | `target`、`key`（可选 `sub`：find/usages/writers/readers/deletes/consumers/lockers） | 按 Redis Key（具体值或模板）查询读写删除/消费/锁位置 |
 | `contextgate_config_find` | `target`、`key`（可选 `sub`：find/usages/undefined/unused） | 查询配置 Key 定义与引用 |
 | `contextgate_source_usages` | `target`、`location`（文件:行号） | 从源码位置反查关联的 SQL / Redis / 配置 |
 

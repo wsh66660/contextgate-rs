@@ -80,9 +80,11 @@ fn render_context(out: &mut String, ctx: &CallContext) {
 
 pub fn render_redis(index: &Index, sub: &str, query: &str) -> String {
     let want_op = |op: &str| match sub {
-        "writers" => op == "WRITE" || op == "INCREMENT" || op == "LOCK",
+        "writers" => op == "WRITE" || op == "INCREMENT",
         "readers" => op == "READ",
         "deletes" => op == "DELETE",
+        "consumers" => op == "POP",
+        "lockers" => op == "LOCK",
         _ => true,
     };
     let mut hits: Vec<_> = index

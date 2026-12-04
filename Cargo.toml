@@ -1,6 +1,6 @@
 [package]
 name = "contextgate"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Source Intelligence Engine：SQL / Redis / 配置 Key <-> 源码 静态索引"
 
